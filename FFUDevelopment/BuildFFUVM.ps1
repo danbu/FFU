@@ -5039,6 +5039,8 @@ function New-FFUFileName {
     $resolvedFFUNameTemplate = $resolvedFFUNameTemplate -replace '{WindowsVersion}', $ffuCaptureNamingInfo.WindowsVersion
     # Replace '{SKU}' with the SKU of the Windows image (e.g., Pro, Enterprise, etc.)
     $resolvedFFUNameTemplate = $resolvedFFUNameTemplate -replace '{SKU}', $shortenedWindowsSKU
+    # Replace '{WindowsArch}' with the Windows Architecture (e.g., x64, amd64)
+    $resolvedFFUNameTemplate = $resolvedFFUNameTemplate -replace '{WindowsArch}', $WindowsArch
     # Replace '{BuildDate}' with the current month and year (e.g., Jan2023)
     $resolvedFFUNameTemplate = $resolvedFFUNameTemplate -replace '{BuildDate}', $ffuCaptureNamingInfo.BuildDate
     # Replace '{yyyy}' with the current year in 4-digit format (e.g., 2023)
