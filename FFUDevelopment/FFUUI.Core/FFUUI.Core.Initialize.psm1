@@ -13,6 +13,165 @@
     This module is critical for setting up the initial state of the application window when it first loads.
 #>
 
+function Get-SessionUserSid {
+    try {
+        # Use the window's session user, which can differ from the elevated process account.
+        if ($null -eq ('FFUUI.SessionIdentity' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+namespace FFUUI
+{
+    public static class SessionIdentity
+    {
+        [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool WTSQuerySessionInformationW(IntPtr server, int sessionId,
+            int informationClass, out IntPtr buffer, out int bytesReturned);
+
+        [DllImport("wtsapi32.dll", ExactSpelling = true)]
+        private static extern void WTSFreeMemory(IntPtr buffer);
+
+        private static string GetSessionString(int sessionId, int informationClass)
+        {
+            IntPtr buffer = IntPtr.Zero;
+            try
+            {
+                if (!WTSQuerySessionInformationW(IntPtr.Zero, sessionId, informationClass,
+                    out buffer, out int bytesReturned))
+                {
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+                return buffer == IntPtr.Zero ? null : Marshal.PtrToStringUni(buffer);
+            }
+            finally
+            {
+                if (buffer != IntPtr.Zero)
+                {
+                    WTSFreeMemory(buffer);
+                }
+            }
+        }
+
+        public static string GetUserAccountName(int sessionId)
+        {
+            const int WTSUserName = 5;
+            const int WTSDomainName = 7;
+            string userName = GetSessionString(sessionId, WTSUserName);
+            if (string.IsNullOrWhiteSpace(userName))
+            {
+                return null;
+            }
+            string domainName = GetSessionString(sessionId, WTSDomainName);
+            return string.IsNullOrWhiteSpace(domainName) ? userName : domainName + "\\" + userName;
+        }
+    }
+}
+'@ -ErrorAction Stop
+        }
+        $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+        $accountName = [FFUUI.SessionIdentity]::GetUserAccountName($sessionId)
+        if ([string]::IsNullOrWhiteSpace($accountName)) {
+            return $null
+        }
+        $account = [System.Security.Principal.NTAccount]::new($accountName)
+        return $account.Translate([System.Security.Principal.SecurityIdentifier]).Value
+    }
+    catch {
+        WriteLog "Could not resolve the session user for System theme. Using WPF defaults: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Get-SessionThemeMode {
+    param([string]$userSid)
+
+    if ([string]::IsNullOrWhiteSpace($userSid)) {
+        return 'System'
+    }
+    try {
+        $preferences = Get-ItemProperty -LiteralPath "Registry::HKEY_USERS\$userSid\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -ErrorAction Stop
+        foreach ($preferenceName in @('AppsUseLightTheme', 'SystemUsesLightTheme')) {
+            $preference = $preferences.PSObject.Properties[$preferenceName]
+            if ($null -ne $preference -and $preference.Value -is [int]) {
+                if ($preference.Value -eq 0) {
+                    return 'Dark'
+                }
+                return 'Light'
+            }
+        }
+    }
+    catch {
+        return 'System'
+    }
+    return 'System'
+}
+
+function Start-SessionThemeMonitor {
+    param(
+        [System.Windows.Window]$window,
+        [PSCustomObject]$state,
+        [string]$userSid
+    )
+
+    $monitor = $state.Data.systemThemeMonitor
+    if ($null -eq $monitor) {
+        $timer = [System.Windows.Threading.DispatcherTimer]::new([System.Windows.Threading.DispatcherPriority]::Background, $window.Dispatcher)
+        $timer.Interval = [TimeSpan]::FromSeconds(2)
+        $monitor = [PSCustomObject]@{
+            Window = $window
+            State = $state
+            UserSid = $userSid
+            Timer = $timer
+            TickHandler = $null
+            ClosedHandler = $null
+        }
+        $timer.Tag = $monitor
+        $monitor.TickHandler = [System.EventHandler]{
+            param($eventSource, $tickEventArgs)
+            $context = $eventSource.Tag
+            if ($null -eq $context -or $context.State.Data.requestedThemeMode -ne 'System') {
+                $eventSource.Stop()
+                return
+            }
+            $resolvedThemeMode = Get-SessionThemeMode -userSid $context.UserSid
+            $themeModeProperty = [System.Windows.Window].GetProperty('ThemeMode')
+            if ($themeModeProperty.GetValue($context.Window).ToString() -ne $resolvedThemeMode) {
+                $themeModeType = $themeModeProperty.PropertyType
+                $themeModeProperty.SetValue($context.Window, $themeModeType::$resolvedThemeMode)
+
+                # Keep open dialogs, including nested dialogs, in sync with the main window
+                $ownedWindows = [System.Collections.Generic.Stack[System.Windows.Window]]::new()
+                foreach ($ownedWindow in $context.Window.OwnedWindows) {
+                    $ownedWindows.Push($ownedWindow)
+                }
+                while ($ownedWindows.Count -gt 0) {
+                    $ownedWindow = $ownedWindows.Pop()
+                    $themeModeProperty.SetValue($ownedWindow, $themeModeType::$resolvedThemeMode)
+                    foreach ($nestedWindow in $ownedWindow.OwnedWindows) {
+                        $ownedWindows.Push($nestedWindow)
+                    }
+                }
+                WriteLog "System theme updated from the desktop user's preference: $resolvedThemeMode"
+            }
+        }
+        $monitor.ClosedHandler = [System.EventHandler]({
+            param($eventSource, $closedEventArgs)
+            $monitor.Timer.Stop()
+            $monitor.Timer.Remove_Tick($monitor.TickHandler)
+            $eventSource.Remove_Closed($monitor.ClosedHandler)
+            $monitor.Timer.Tag = $null
+            $monitor.State.Data.systemThemeMonitor = $null
+        }.GetNewClosure())
+        $timer.Add_Tick($monitor.TickHandler)
+        $window.Add_Closed($monitor.ClosedHandler)
+        $state.Data.systemThemeMonitor = $monitor
+    }
+    $monitor.UserSid = $userSid
+    $monitor.Timer.Start()
+}
+
 function Initialize-FluentTheme {
     param(
         [Parameter(Mandatory = $true)]
@@ -56,10 +215,34 @@ function Initialize-FluentTheme {
         $State.Flags.isFluentSupported = $true
     }
 
+    $effectiveThemeMode = $ThemeMode
+    $followSessionTheme = $false
+    if ($null -ne $State) {
+        $State.Data.requestedThemeMode = $ThemeMode
+        if ($null -ne $State.Data.systemThemeMonitor) {
+            $State.Data.systemThemeMonitor.Timer.Stop()
+        }
+    }
+    if ($ThemeMode -eq 'System') {
+        $sessionUserSid = Get-SessionUserSid
+        if (-not [string]::IsNullOrWhiteSpace($sessionUserSid)) {
+            $processIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+            try {
+                $followSessionTheme = $sessionUserSid -ne $processIdentity.User.Value
+            }
+            finally {
+                $processIdentity.Dispose()
+            }
+            if ($followSessionTheme) {
+                $effectiveThemeMode = Get-SessionThemeMode -userSid $sessionUserSid
+            }
+        }
+    }
+
     # Resolve the ThemeMode enum value using reflection to avoid compile-time experimental attribute issues
     $themeModeType = [System.Windows.Window].GetProperty("ThemeMode").PropertyType
     $themeModeValue = $null
-    switch ($ThemeMode) {
+    switch ($effectiveThemeMode) {
         "Light" { $themeModeValue = $themeModeType::Light }
         "Dark" { $themeModeValue = $themeModeType::Dark }
         "System" { $themeModeValue = $themeModeType::System }
@@ -68,7 +251,10 @@ function Initialize-FluentTheme {
 
     # Apply the Fluent theme mode to the window
     $themeModeProperty.SetValue($Window, $themeModeValue)
-    WriteLog "Applied Fluent theme: $ThemeMode"
+	WriteLog "Applied Fluent theme: $ThemeMode (resolved: $effectiveThemeMode)"
+	if ($followSessionTheme -and $null -ne $State) {
+		Start-SessionThemeMonitor -window $Window -state $State -userSid $sessionUserSid
+	}
 
     # Re-create implicit tooltip styles with BasedOn pointing to the Fluent base style
     # This preserves the Tag-to-ToolTip binding while inheriting Fluent visual styling
@@ -162,6 +348,14 @@ function Initialize-UIControls {
     $State.Controls.btnCheckWingetModule = $window.FindName('btnCheckWingetModule')
     $State.Controls.txtWingetVersion = $window.FindName('txtWingetVersion')
     $State.Controls.txtWingetModuleVersion = $window.FindName('txtWingetModuleVersion')
+	$State.Controls.txtLatestWingetVersion = $window.FindName('txtLatestWingetVersion')
+	$State.Controls.txtLatestWingetModuleVersion = $window.FindName('txtLatestWingetModuleVersion')
+	$State.Controls.txtWingetComponentStatus = $window.FindName('txtWingetComponentStatus')
+	$State.Controls.btnUpdateWinget = $window.FindName('btnUpdateWinget')
+	$State.Data.wingetComponentStatus = $null
+	$State.Data.wingetAvailableUpdates = $null
+	$State.Flags.wingetRestartRequired = $false
+	$State.Flags.wingetBusy = $false
     $State.Controls.applicationPathPanel = $window.FindName('applicationPathPanel')
     $State.Controls.appListJsonPathPanel = $window.FindName('appListJsonPathPanel')
     $State.Controls.userAppListPathPanel = $window.FindName('userAppListPathPanel')
@@ -178,11 +372,14 @@ function Initialize-UIControls {
     $State.Controls.btnImportWingetList = $window.FindName('btnImportWingetList')
     $State.Controls.btnClearWingetList = $window.FindName('btnClearWingetList')
     $State.Controls.btnDownloadSelected = $window.FindName('btnDownloadSelected')
+	$State.Controls.btnWingetSearch.IsEnabled = $false
+	$State.Controls.btnDownloadSelected.IsEnabled = $false
     $State.Controls.btnBrowseAppSource = $window.FindName('btnBrowseAppSource')
     $State.Controls.btnBrowseFFUDevPath = $window.FindName('btnBrowseFFUDevPath')
     $State.Controls.btnBrowseFFUCaptureLocation = $window.FindName('btnBrowseFFUCaptureLocation')
     $State.Controls.btnBrowseOfficePath = $window.FindName('btnBrowseOfficePath')
     $State.Controls.btnBrowseDriversFolder = $window.FindName('btnBrowseDriversFolder')
+	$State.Controls.btnBrowseDriversTempPath = $window.FindName('btnBrowseDriversTempPath')
     $State.Controls.btnBrowsePEDriversFolder = $window.FindName('btnBrowsePEDriversFolder')
     $State.Controls.txtAppName = $window.FindName('txtAppName')
     $State.Controls.txtAppCommandLine = $window.FindName('txtAppCommandLine')
@@ -259,7 +456,7 @@ function Initialize-UIControls {
     $State.Controls.cmbWindowsPartitionDriveLetter = $window.FindName('cmbWindowsPartitionDriveLetter')
     $State.Controls.cmbRecoveryPartitionDriveLetter = $window.FindName('cmbRecoveryPartitionDriveLetter')
     $State.Controls.txtOSPartitionSizeGB = $window.FindName('txtOSPartitionSizeGB')
-    $State.Controls.txtRecoveryPartitionSizeGB = $window.FindName('txtRecoveryPartitionSizeGB')
+	$State.Controls.txtRecoveryPartitionSizeMiB = $window.FindName('txtRecoveryPartitionSizeMiB')
     $State.Controls.ellipseDiskLayoutCapacityStatus = $window.FindName('ellipseDiskLayoutCapacityStatus')
     $State.Controls.txtDiskLayoutCapacityStatusValue = $window.FindName('txtDiskLayoutCapacityStatusValue')
     $State.Controls.txtDataPartitionName = $window.FindName('txtDataPartitionName')
@@ -278,14 +475,18 @@ function Initialize-UIControls {
     $State.Controls.btnMoveDataPartitionBottom = $window.FindName('btnMoveDataPartitionBottom')
     $State.Controls.lstDataPartitions = $window.FindName('lstDataPartitions')
     $State.Controls.cmbLogicalSectorSize = $window.FindName('cmbLogicalSectorSize')
+    $State.Controls.txtVMTimeoutMinutes = $window.FindName('txtVMTimeoutMinutes')
     $State.Controls.txtProductKey = $window.FindName('txtProductKey')
     $State.Controls.txtOfficePath = $window.FindName('txtOfficePath')
     $State.Controls.txtOfficeConfigXMLFilePath = $window.FindName('txtOfficeConfigXMLFilePath')
     $State.Controls.btnBrowseOfficeConfigXMLFile = $window.FindName('btnBrowseOfficeConfigXMLFile')
     $State.Controls.txtDriversFolder = $window.FindName('txtDriversFolder')
+	$State.Controls.txtDriversTempPath = $window.FindName('txtDriversTempPath')
     $State.Controls.txtPEDriversFolder = $window.FindName('txtPEDriversFolder')
     $State.Controls.chkCopyPEDrivers = $window.FindName('chkCopyPEDrivers')
     $State.Controls.chkUseDriversAsPEDrivers = $window.FindName('chkUseDriversAsPEDrivers')
+	$State.Controls.chkAddPEDriversToWinRE = $window.FindName('chkAddPEDriversToWinRE')
+	$State.Controls.chkCacheWinREInVHDX = $window.FindName('chkCacheWinREInVHDX')
     $State.Controls.chkUpdateLatestCU = $window.FindName('chkUpdateLatestCU')
     $State.Controls.chkUpdateLatestNet = $window.FindName('chkUpdateLatestNet')
     $State.Controls.chkUpdateLatestDefender = $window.FindName('chkUpdateLatestDefender')
@@ -473,6 +674,7 @@ function Initialize-UIDefaults {
     $State.Controls.txtOSPartitionSizeGB.Clear()
     $State.Data.createRecoveryPartition = $true
     $State.Controls.cmbLogicalSectorSize.SelectedItem = ($State.Controls.cmbLogicalSectorSize.Items | Where-Object { $_.Content -eq $State.Defaults.generalDefaults.LogicalSectorSize.ToString() })
+    $State.Controls.txtVMTimeoutMinutes.Text = [string]$State.Defaults.generalDefaults.VMTimeoutMinutes
    
     # Populate Windows Release, Version, and SKU comboboxes
     # Initialize Windows settings combos based on media source mode
@@ -518,6 +720,7 @@ function Initialize-UIDefaults {
 
     # Drivers tab defaults from General Defaults
     $State.Controls.txtDriversFolder.Text = $State.Defaults.generalDefaults.DriversFolder
+	$State.Controls.txtDriversTempPath.Text = $State.Defaults.generalDefaults.DriversTempPath
     $State.Controls.txtPEDriversFolder.Text = $State.Defaults.generalDefaults.PEDriversFolder
     $State.Controls.txtDriversJsonPath.Text = $State.Defaults.generalDefaults.DriversJsonPath
     $State.Controls.chkDownloadDrivers.IsChecked = $State.Defaults.generalDefaults.DownloadDrivers
@@ -525,6 +728,8 @@ function Initialize-UIDefaults {
     $State.Controls.chkCopyDrivers.IsChecked = $State.Defaults.generalDefaults.CopyDrivers
     $State.Controls.chkCopyPEDrivers.IsChecked = $State.Defaults.generalDefaults.CopyPEDrivers
     $State.Controls.chkUseDriversAsPEDrivers.IsChecked = $State.Defaults.generalDefaults.UseDriversAsPEDrivers
+	$State.Controls.chkAddPEDriversToWinRE.IsChecked = $State.Defaults.generalDefaults.AddPEDriversToWinRE
+	$State.Controls.chkCacheWinREInVHDX.IsChecked = $State.Defaults.generalDefaults.CacheWinREInVHDX
     $State.Controls.chkCompressDriversToWIM.IsChecked = $State.Defaults.generalDefaults.CompressDownloadedDriversToWim
 
     # Drivers tab UI logic
@@ -626,6 +831,27 @@ function Initialize-DynamicUIElements {
     # Add other sortable columns with left-aligned headers
     Add-SortableColumn -gridView $driverModelsGridView -header "Make" -binding "Make" -width 100 -headerHorizontalAlignment Left
     Add-SortableColumn -gridView $driverModelsGridView -header "Model" -binding "Model" -width 200 -headerHorizontalAlignment Left
+	$ignoreDriverColumn = [System.Windows.Controls.GridViewColumn]::new()
+	$ignoreDriverHeader = [System.Windows.Controls.GridViewColumnHeader]::new()
+	$ignoreDriverHeader.Content = 'Ignore Errors'
+	$ignoreDriverHeader.Tag = 'IgnoreDriverDownloadErrors'
+	$ignoreDriverHeader.HorizontalContentAlignment = [System.Windows.HorizontalAlignment]::Left
+	$ignoreDriverToolTip = 'Continue with verified drivers if individual packages fail. Missing drivers can affect boot, networking, or input. At least one usable package must remain.'
+	$ignoreDriverHeader.ToolTip = $ignoreDriverToolTip
+	$ignoreDriverColumn.Header = $ignoreDriverHeader
+	$ignoreDriverColumn.Width = 240
+	$ignoreDriverTemplate = [System.Windows.DataTemplate]::new()
+	$ignoreDriverCheckFactory = [System.Windows.FrameworkElementFactory]::new([System.Windows.Controls.CheckBox])
+	$ignoreDriverCheckFactory.SetValue([System.Windows.FrameworkElement]::HorizontalAlignmentProperty, [System.Windows.HorizontalAlignment]::Center)
+	$ignoreDriverCheckFactory.SetValue([System.Windows.FrameworkElement]::VerticalAlignmentProperty, [System.Windows.VerticalAlignment]::Center)
+	$ignoreDriverCheckFactory.SetValue([System.Windows.FrameworkElement]::ToolTipProperty, $ignoreDriverToolTip)
+	$ignoreDriverBinding = [System.Windows.Data.Binding]::new('IgnoreDriverDownloadErrors')
+	$ignoreDriverBinding.Mode = [System.Windows.Data.BindingMode]::TwoWay
+	$ignoreDriverBinding.UpdateSourceTrigger = [System.Windows.Data.UpdateSourceTrigger]::PropertyChanged
+	$ignoreDriverCheckFactory.SetBinding([System.Windows.Controls.Primitives.ToggleButton]::IsCheckedProperty, $ignoreDriverBinding)
+	$ignoreDriverTemplate.VisualTree = $ignoreDriverCheckFactory
+	$ignoreDriverColumn.CellTemplate = $ignoreDriverTemplate
+	$driverModelsGridView.Columns.Add($ignoreDriverColumn)
     Add-SortableColumn -gridView $driverModelsGridView -header "Status" -binding "DownloadStatus" -width 150 -headerHorizontalAlignment Left
     $State.Controls.lstDriverModels.AddHandler(
         [System.Windows.Controls.GridViewColumnHeader]::ClickEvent,
@@ -644,7 +870,7 @@ function Initialize-DynamicUIElements {
     )
 
     # Keep driver model columns sized to the current visible content.
-    Enable-ListViewColumnAutoResize -ListView $State.Controls.lstDriverModels -FixedColumnIndexes @(0)
+    Enable-ListViewColumnAutoResize -ListView $State.Controls.lstDriverModels -FixedColumnIndexes @(0, 3)
 
     # Winget Search ListView setup
     $wingetGridView = New-Object System.Windows.Controls.GridView
@@ -788,6 +1014,32 @@ function Initialize-DynamicUIElements {
     $wingetGridView.Columns.Add($ignoreColumn)
     # --- END: Add Ignore Non-Zero Exit Codes Column ---
 
+	$argumentColumn = [System.Windows.Controls.GridViewColumn]::new()
+	$argumentColumn.Header = [System.Windows.Controls.GridViewColumnHeader]@{
+		Content                    = 'Argument Override'
+		Tag                        = 'Arguments'
+		HorizontalContentAlignment = [System.Windows.HorizontalAlignment]::Left
+		Padding                    = [System.Windows.Thickness]::new(5, 2, 5, 2)
+	}
+	$argumentColumn.Width = 240
+
+	$argumentTextBoxFactory = [System.Windows.FrameworkElementFactory]::new([System.Windows.Controls.TextBox])
+	$argumentBinding = [System.Windows.Data.Binding]@{
+		Path                = [System.Windows.PropertyPath]::new('Arguments')
+		Mode                = [System.Windows.Data.BindingMode]::TwoWay
+		UpdateSourceTrigger = [System.Windows.Data.UpdateSourceTrigger]::PropertyChanged
+	}
+	$argumentTextBoxFactory.SetBinding([System.Windows.Controls.TextBox]::TextProperty, $argumentBinding)
+	$argumentTextBoxFactory.SetBinding([System.Windows.UIElement]::IsEnabledProperty, [System.Windows.Data.Binding]::new('CanEditArguments'))
+	$argumentTextBoxFactory.SetValue([System.Windows.Automation.AutomationProperties]::NameProperty, 'Argument Override')
+	$argumentTextBoxFactory.SetValue([System.Windows.FrameworkElement]::ToolTipProperty, 'Enter installer switches for a Winget EXE or MSI. Leave blank for defaults. FFU supplies the MSI path.')
+
+	$argumentCellTemplate = [System.Windows.DataTemplate]::new()
+	$argumentCellTemplate.VisualTree = $argumentTextBoxFactory
+	$argumentColumn.CellTemplate = $argumentCellTemplate
+	$argumentColumnIndex = $wingetGridView.Columns.Count
+	$wingetGridView.Columns.Add($argumentColumn)
+
     Add-SortableColumn -gridView $wingetGridView -header "Download Status" -binding "DownloadStatus" -width 150 -headerHorizontalAlignment Left
     $State.Controls.lstWingetResults.AddHandler(
         [System.Windows.Controls.GridViewColumnHeader]::ClickEvent,
@@ -806,7 +1058,7 @@ function Initialize-DynamicUIElements {
     )
 
     # Keep Winget result columns sized to the current visible content.
-    Enable-ListViewColumnAutoResize -ListView $State.Controls.lstWingetResults -FixedColumnIndexes @(0)
+	Enable-ListViewColumnAutoResize -ListView $State.Controls.lstWingetResults -FixedColumnIndexes @(0, $argumentColumnIndex)
 
     # BYO Applications ListView setup
     $byoAppsGridView = New-Object System.Windows.Controls.GridView
@@ -861,19 +1113,7 @@ function Initialize-DynamicUIElements {
     $driveLetterColumn.CellTemplate = $driveLetterTemplate
     $diskLayoutGridView.Columns.Add($driveLetterColumn)
 
-    $sizeColumn = New-Object System.Windows.Controls.GridViewColumn
-    $sizeColumn.Header = "Size (GB)"
-    $sizeColumn.Width = 120
-    $sizeTemplate = New-Object System.Windows.DataTemplate
-    $sizeFactory = New-Object System.Windows.FrameworkElementFactory([System.Windows.Controls.TextBox])
-    $sizeBinding = New-Object System.Windows.Data.Binding("SizeGB")
-    $sizeBinding.Mode = [System.Windows.Data.BindingMode]::TwoWay
-    $sizeBinding.UpdateSourceTrigger = [System.Windows.Data.UpdateSourceTrigger]::PropertyChanged
-    $sizeFactory.SetBinding([System.Windows.Controls.TextBox]::TextProperty, $sizeBinding)
-    $sizeFactory.SetBinding([System.Windows.Controls.Control]::IsEnabledProperty, (New-Object System.Windows.Data.Binding("CanEditSize")))
-    $sizeTemplate.VisualTree = $sizeFactory
-    $sizeColumn.CellTemplate = $sizeTemplate
-    $diskLayoutGridView.Columns.Add($sizeColumn)
+	$diskLayoutGridView.Columns.Add((New-DiskLayoutSizeColumn))
 
     $fillRemainingColumn = New-Object System.Windows.Controls.GridViewColumn
     $fillRemainingColumn.Header = "Fill Remaining"
@@ -1107,5 +1347,34 @@ function Initialize-DynamicUIElements {
     }
 }
 
+
+function New-DiskLayoutSizeColumn {
+	$sizeColumn = [System.Windows.Controls.GridViewColumn]::new()
+	$sizeColumn.Header = 'Size'
+	$sizeColumn.Width = 140
+	$sizeTemplate = [System.Windows.DataTemplate]::new()
+	$sizePanel = [System.Windows.FrameworkElementFactory]::new([System.Windows.Controls.DockPanel])
+
+	$sizeUnitFactory = [System.Windows.FrameworkElementFactory]::new([System.Windows.Controls.TextBlock])
+	$sizeUnitFactory.SetValue([System.Windows.Controls.DockPanel]::DockProperty, [System.Windows.Controls.Dock]::Right)
+	$sizeUnitFactory.SetValue([System.Windows.FrameworkElement]::MarginProperty, [System.Windows.Thickness]::new(8, 0, 0, 0))
+	$sizeUnitFactory.SetValue([System.Windows.FrameworkElement]::VerticalAlignmentProperty, [System.Windows.VerticalAlignment]::Center)
+	$sizeUnitFactory.SetBinding([System.Windows.Controls.TextBlock]::TextProperty, [System.Windows.Data.Binding]::new('SizeUnit'))
+	$sizePanel.AppendChild($sizeUnitFactory)
+
+	$sizeFactory = [System.Windows.FrameworkElementFactory]::new([System.Windows.Controls.TextBox])
+	$sizeBinding = [System.Windows.Data.Binding]::new('SizeText')
+	$sizeBinding.Mode = [System.Windows.Data.BindingMode]::TwoWay
+	$sizeBinding.UpdateSourceTrigger = [System.Windows.Data.UpdateSourceTrigger]::PropertyChanged
+	$sizeBinding.NotifyOnSourceUpdated = $true
+	$sizeFactory.SetBinding([System.Windows.Controls.TextBox]::TextProperty, $sizeBinding)
+	$sizeFactory.SetBinding([System.Windows.Controls.Control]::IsEnabledProperty, [System.Windows.Data.Binding]::new('CanEditSize'))
+	$sizeFactory.SetBinding([System.Windows.Automation.AutomationProperties]::NameProperty, [System.Windows.Data.Binding]::new('SizeEditorLabel'))
+	$sizePanel.AppendChild($sizeFactory)
+
+	$sizeTemplate.VisualTree = $sizePanel
+	$sizeColumn.CellTemplate = $sizeTemplate
+	return $sizeColumn
+}
 
 Export-ModuleMember -Function *

@@ -9,7 +9,7 @@ function Get-UIConfig {
         [Parameter(Mandatory = $true)]
         [psobject]$State
     )
-    Sync-DiskLayoutRowsToControls -State $State
+	$diskLayoutConfig = Get-DiskLayoutConfig -State $State
 
     # Create hash to store configuration
     $config = [ordered]@{
@@ -36,6 +36,8 @@ function Get-UIConfig {
         CopyOfficeConfigXML            = $State.Controls.chkCopyOfficeConfigXML.IsChecked
         CopyPEDrivers                  = $State.Controls.chkCopyPEDrivers.IsChecked
         UseDriversAsPEDrivers          = $State.Controls.chkUseDriversAsPEDrivers.IsChecked
+		AddPEDriversToWinRE            = $State.Controls.chkAddPEDriversToWinRE.IsChecked
+		CacheWinREInVHDX               = $State.Controls.chkCacheWinREInVHDX.IsChecked
         CopyPPKG                       = $State.Controls.chkCopyPPKG.IsChecked
         CopyUnattend                   = $State.Controls.chkCopyUnattend.IsChecked
         DeviceNamingMode               = Get-ConfiguredDeviceNamingMode -State $State
@@ -50,15 +52,12 @@ function Get-UIConfig {
         UnattendX64FilePath            = $State.Controls.txtUnattendX64FilePath.Text
         UnattendArm64FilePath          = $State.Controls.txtUnattendArm64FilePath.Text
         CustomFFUNameTemplate          = $State.Controls.txtCustomFFUNameTemplate.Text
-        Disksize                       = [int64]$State.Controls.txtDiskSize.Text * 1GB
-        OSPartitionSize                = ConvertTo-PartitionSizeBytesFromGBText -Text $State.Controls.txtOSPartitionSizeGB.Text -FieldName 'Windows Partition Size'
-        RecoveryPartitionSize          = ConvertTo-PartitionSizeBytesFromGBText -Text $State.Controls.txtRecoveryPartitionSizeGB.Text -FieldName 'Recovery Partition Size'
-        CreateRecoveryPartition        = [bool]$State.Data.createRecoveryPartition
-        AdditionalDataPartitions       = @(Get-AdditionalDataPartitionConfigRows -State $State)
         DownloadDrivers                = $State.Controls.chkDownloadDrivers.IsChecked
         DriversFolder                  = $State.Controls.txtDriversFolder.Text
+		DriversTempPath                 = $State.Controls.txtDriversTempPath.Text
         DriversJsonPath                = $State.Controls.txtDriversJsonPath.Text
         EnableVMNetworking             = $State.Controls.chkEnableVMNetworking.IsChecked
+        VMTimeoutMinutes               = ConvertTo-FFUVMTimeoutMinutes -Value $State.Controls.txtVMTimeoutMinutes.Text
         FFUCaptureLocation             = $State.Controls.txtFFUCaptureLocation.Text
         FFUDevelopmentPath             = $State.Controls.txtFFUDevPath.Text
         FFUPrefix                      = $State.Controls.txtVMNamePrefix.Text
@@ -68,10 +67,6 @@ function Get-UIConfig {
         InstallWingetApps              = $State.Controls.chkInstallWingetApps.IsChecked
         ISOPath                        = $State.Controls.txtISOPath.Text
         WindowsMediaSource             = if ($null -ne $State.Controls.rbProvideISO -and $State.Controls.rbProvideISO.IsChecked) { "Provide Windows ISO" } else { "Download Windows ESD" }
-        SystemPartitionDriveLetter     = $State.Controls.cmbSystemPartitionDriveLetter.SelectedItem.Content
-        WindowsPartitionDriveLetter    = $State.Controls.cmbWindowsPartitionDriveLetter.SelectedItem.Content
-        RecoveryPartitionDriveLetter   = $State.Controls.cmbRecoveryPartitionDriveLetter.SelectedItem.Content
-        LogicalSectorSizeBytes         = [int]$State.Controls.cmbLogicalSectorSize.SelectedItem.Content
         # Make                           = $null
         MediaType                      = $State.Controls.cmbMediaType.SelectedItem
         Memory                         = [int64]$State.Controls.txtMemory.Text * 1GB
@@ -164,6 +159,9 @@ function Get-UIConfig {
                 ForEach-Object { $_.FullName }
         )
     }
+	foreach ($configKey in $diskLayoutConfig.Keys) {
+		$config[$configKey] = $diskLayoutConfig[$configKey]
+	}
     WriteLog "Get-UIConfig: Saving $($config.AdditionalDataPartitions.Count) additional data partition(s)."
     
     return $config
@@ -298,46 +296,102 @@ function Get-ComboBoxSelectedContent {
     return [string]$ComboBox.SelectedItem
 }
 
-function ConvertTo-PartitionSizeBytesFromGBText {
-    param(
-        [AllowNull()]
-        [object]$Text,
-        [string]$FieldName
-    )
+function ConvertTo-PartitionSizeBytes {
+	param(
+		[string]$Text,
+		[string]$FieldName,
+		[ValidateSet('MiB', 'GiB')][string]$Unit = 'GiB',
+		[switch]$Required
+	)
 
-    if ($null -eq $Text -or [string]::IsNullOrWhiteSpace([string]$Text)) {
-        return [int64]0
-    }
+	[decimal]$size = 0
+	$unitBytes = if ($Unit -eq 'MiB') { 1MB } else { 1GB }
+	$numberStyle = [System.Globalization.NumberStyles]::AllowDecimalPoint -bor [System.Globalization.NumberStyles]::AllowLeadingSign
+	if (-not [string]::IsNullOrWhiteSpace($Text) -and -not [decimal]::TryParse($Text.Trim(), $numberStyle, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$size)) {
+		throw "$FieldName must be a number in $Unit. Use a period for decimals."
+	}
+	if ($size -lt 0 -or $size -gt ([decimal][long]::MaxValue / $unitBytes)) {
+		throw "$FieldName is outside the supported size range."
+	}
 
-    $trimmedText = ([string]$Text).Trim()
-    [decimal]$sizeGb = 0
-    if (-not [decimal]::TryParse($trimmedText, [System.Globalization.NumberStyles]::Number, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sizeGb)) {
-        throw "$FieldName must be a number in GB."
-    }
-
-    if ($sizeGb -lt 0) {
-        throw "$FieldName cannot be negative."
-    }
-
-    return [int64]($sizeGb * 1GB)
+	$sizeBytes = $size * $unitBytes
+	if ($Required -and ($sizeBytes -le 0 -or $sizeBytes -ne [Math]::Truncate($sizeBytes))) {
+		throw "$FieldName must be greater than zero and represent a whole number of bytes."
+	}
+	return [int64]$sizeBytes
 }
 
-function Get-PartitionSizeGBDisplay {
-    param(
-        [object]$SizeBytes
-    )
+function Format-PartitionSizeText {
+	param(
+		[int64]$SizeBytes,
+		[ValidateSet('MiB', 'GiB')][string]$Unit = 'GiB'
+	)
 
-    [decimal]$parsedSizeBytes = 0
-    if ($null -eq $SizeBytes -or -not [decimal]::TryParse([string]$SizeBytes, [ref]$parsedSizeBytes) -or $parsedSizeBytes -le 0) {
-        return ''
-    }
+	if ($SizeBytes -eq 0) { return '' }
 
-    $sizeGb = $parsedSizeBytes / 1GB
-    if (($parsedSizeBytes % 1GB) -eq 0) {
-        return ([int64]$sizeGb).ToString([System.Globalization.CultureInfo]::InvariantCulture)
-    }
+	$unitBytes = if ($Unit -eq 'MiB') { 1MB } else { 1GB }
+	$size = [decimal]$SizeBytes / $unitBytes
+	if ($Unit -eq 'GiB') {
+		# Prefer a short decimal if converting back to bytes gives the exact saved value.
+		for ($digits = 0; $digits -le 10; $digits++) {
+			$rounded = [Math]::Round($size, $digits)
+			if ([Math]::Round($rounded * $unitBytes) -eq $SizeBytes) {
+				$size = $rounded
+				break
+			}
+		}
+	}
+	return $size.ToString('0.####################', [System.Globalization.CultureInfo]::InvariantCulture)
+}
 
-    return $sizeGb.ToString('0.##', [System.Globalization.CultureInfo]::InvariantCulture)
+function Get-DiskLayoutConfig {
+	param([psobject]$State)
+
+	Sync-DiskLayoutRowsToControls -State $State
+	$config = @{
+		Disksize                     = ConvertTo-PartitionSizeBytes -Text $State.Controls.txtDiskSize.Text -FieldName 'Disk Size'
+		SystemPartitionSize          = if ($null -eq $State.Data.systemPartitionSizeText) { 0 } else { ConvertTo-PartitionSizeBytes -Text $State.Data.systemPartitionSizeText -FieldName 'System Partition Size' -Unit 'MiB' -Required }
+		MSRPartitionSize             = if ($null -eq $State.Data.msrPartitionSizeText) { 0 } else { ConvertTo-PartitionSizeBytes -Text $State.Data.msrPartitionSizeText -FieldName 'MSR Partition Size' -Unit 'MiB' -Required }
+		OSPartitionSize              = ConvertTo-PartitionSizeBytes -Text $State.Controls.txtOSPartitionSizeGB.Text -FieldName 'Windows Partition Size'
+		RecoveryPartitionSize        = ConvertTo-PartitionSizeBytes -Text $State.Controls.txtRecoveryPartitionSizeMiB.Text -FieldName 'Recovery Partition Size' -Unit 'MiB'
+		CreateRecoveryPartition      = [bool]$State.Data.createRecoveryPartition
+		AdditionalDataPartitions     = @(Get-AdditionalDataPartitionConfigRows -State $State)
+		SystemPartitionDriveLetter   = Get-ComboBoxSelectedContent -ComboBox $State.Controls.cmbSystemPartitionDriveLetter
+		WindowsPartitionDriveLetter  = Get-ComboBoxSelectedContent -ComboBox $State.Controls.cmbWindowsPartitionDriveLetter
+		RecoveryPartitionDriveLetter = Get-ComboBoxSelectedContent -ComboBox $State.Controls.cmbRecoveryPartitionDriveLetter
+		LogicalSectorSizeBytes       = [uint32](Get-ComboBoxSelectedContent -ComboBox $State.Controls.cmbLogicalSectorSize)
+	}
+	$null = Resolve-FFUPartitionSizes -LogicalSectorSizeBytes $config.LogicalSectorSizeBytes -SystemPartitionSize $config.SystemPartitionSize -MSRPartitionSize $config.MSRPartitionSize
+	return $config
+}
+
+function Set-DiskLayoutConfig {
+	param(
+		[psobject]$State,
+		[psobject]$ConfigContent
+	)
+
+	$sectorSize = if ($null -ne $ConfigContent.LogicalSectorSizeBytes) { [uint32]$ConfigContent.LogicalSectorSizeBytes } else { $State.Defaults.generalDefaults.LogicalSectorSize }
+	$sizes = Resolve-FFUPartitionSizes -LogicalSectorSizeBytes $sectorSize -SystemPartitionSize $ConfigContent.SystemPartitionSize -MSRPartitionSize $ConfigContent.MSRPartitionSize
+
+	$State.Flags['loadingDiskLayout'] = $true
+	try {
+		$State.Controls.cmbLogicalSectorSize.SelectedItem = $State.Controls.cmbLogicalSectorSize.Items | Where-Object { $_.Content -eq [string]$sectorSize } | Select-Object -First 1
+		$State.Data.systemPartitionSizeText = if ([decimal]$ConfigContent.SystemPartitionSize -ne 0) { Format-PartitionSizeText -SizeBytes $sizes.SystemPartitionSize -Unit 'MiB' }
+		$State.Data.msrPartitionSizeText = if ([decimal]$ConfigContent.MSRPartitionSize -ne 0) { Format-PartitionSizeText -SizeBytes $sizes.MSRPartitionSize -Unit 'MiB' }
+		Set-UIValue -ControlName 'txtDiskSize' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'Disksize' -TransformValue { param($val) Format-PartitionSizeText -SizeBytes $val } -State $State
+		$State.Controls.txtOSPartitionSizeGB.Text = Format-PartitionSizeText -SizeBytes $ConfigContent.OSPartitionSize
+		$State.Controls.txtRecoveryPartitionSizeMiB.Text = Format-PartitionSizeText -SizeBytes $ConfigContent.RecoveryPartitionSize -Unit 'MiB'
+		$State.Data.createRecoveryPartition = if ($null -ne $ConfigContent.CreateRecoveryPartition) { [System.Convert]::ToBoolean($ConfigContent.CreateRecoveryPartition) } else { $true }
+		Set-UIValue -ControlName 'cmbSystemPartitionDriveLetter' -PropertyName 'SelectedItem' -ConfigObject $ConfigContent -ConfigKey 'SystemPartitionDriveLetter' -TransformValue { param($val) ([string]$val).Trim().TrimEnd(':').ToUpperInvariant() } -State $State
+		Set-UIValue -ControlName 'cmbWindowsPartitionDriveLetter' -PropertyName 'SelectedItem' -ConfigObject $ConfigContent -ConfigKey 'WindowsPartitionDriveLetter' -TransformValue { param($val) ([string]$val).Trim().TrimEnd(':').ToUpperInvariant() } -State $State
+		Set-UIValue -ControlName 'cmbRecoveryPartitionDriveLetter' -PropertyName 'SelectedItem' -ConfigObject $ConfigContent -ConfigKey 'RecoveryPartitionDriveLetter' -TransformValue { param($val) ([string]$val).Trim().TrimEnd(':').ToUpperInvariant() } -State $State
+	}
+	finally {
+		$State.Flags['loadingDiskLayout'] = $false
+	}
+
+	Import-AdditionalDataPartitionsFromConfig -State $State -ConfigContent $ConfigContent
 }
 
 function Get-PartitionDriveLetterOptions {
@@ -360,8 +414,9 @@ function New-DiskLayoutPartitionRow {
         [string]$Name,
         [string]$Label,
         [string]$DriveLetter,
-        [string]$SizeGB,
-        [int64]$SizeBytes = 0,
+		[string]$SizeText,
+		[ValidateSet('MiB', 'GiB')][string]$SizeUnit = 'GiB',
+		[string]$DefaultSizeText,
         [bool]$FillRemaining,
         [bool]$PersistDriveLetter,
         [string]$FileSystem = 'NTFS',
@@ -388,8 +443,10 @@ function New-DiskLayoutPartitionRow {
         Label                = $Label
         DriveLetter          = $DriveLetter
         DriveLetterOptions   = @(Get-PartitionDriveLetterOptions -DataPartition:($PartitionType -eq 'Data'))
-        SizeGB               = $SizeGB
-        SizeBytes            = $SizeBytes
+		SizeText             = $SizeText
+		SizeUnit             = $SizeUnit
+		SizeEditorLabel      = "$Name partition size ($SizeUnit)"
+		DefaultSizeText      = $DefaultSizeText
         FillRemaining        = $FillRemaining
         FillRemainingVisibility = $FillRemainingVisibility
         PersistDriveLetter   = $PersistDriveLetter
@@ -434,13 +491,19 @@ function Get-DiskLayoutPartitionRows {
     $windowsSizeText = [string]$State.Controls.txtOSPartitionSizeGB.Text
     $windowsFillRemaining = [string]::IsNullOrWhiteSpace($windowsSizeText)
 
+	$defaultSizes = Resolve-FFUPartitionSizes -LogicalSectorSizeBytes (Get-ComboBoxSelectedContent -ComboBox $State.Controls.cmbLogicalSectorSize)
+	$defaultSystemText = Format-PartitionSizeText -SizeBytes $defaultSizes.SystemPartitionSize -Unit 'MiB'
+	$defaultMSRText = Format-PartitionSizeText -SizeBytes $defaultSizes.MSRPartitionSize -Unit 'MiB'
+	$systemSizeText = $State.Data.systemPartitionSizeText ?? $defaultSystemText
+	$msrSizeText = $State.Data.msrPartitionSizeText ?? $defaultMSRText
+
     $rows = [System.Collections.Generic.List[PSCustomObject]]::new()
-    $rows.Add((New-DiskLayoutPartitionRow -PartitionType 'System' -Name 'System' -DriveLetter (Get-ComboBoxDriveLetterValue -ComboBox $State.Controls.cmbSystemPartitionDriveLetter -DefaultValue 'S') -SizeGB '0.26' -SizeBytes 260MB -CanEditDriveLetter $true -CanEditSize $false -CanEditFillRemaining $false -FillRemainingVisibility 'Hidden' -CanRemove $false -CanReorder $false))
-    $rows.Add((New-DiskLayoutPartitionRow -PartitionType 'MSR' -Name 'MSR' -SizeGB '0.016' -SizeBytes 16MB -CanEditDriveLetter $false -CanEditSize $false -CanEditFillRemaining $false -FillRemainingVisibility 'Hidden' -CanRemove $false -CanReorder $false))
-    $rows.Add((New-DiskLayoutPartitionRow -PartitionType 'Windows' -Name 'Windows' -DriveLetter (Get-ComboBoxDriveLetterValue -ComboBox $State.Controls.cmbWindowsPartitionDriveLetter -DefaultValue 'W') -SizeGB $windowsSizeText -SizeBytes (ConvertTo-PartitionSizeBytesFromGBText -Text $windowsSizeText -FieldName 'Windows Partition Size') -FillRemaining $windowsFillRemaining -CanEditDriveLetter $true -CanEditSize $true -CanEditFillRemaining $true -FillRemainingVisibility 'Visible' -CanRemove $false -CanReorder $false))
+	$rows.Add((New-DiskLayoutPartitionRow -PartitionType 'System' -Name 'System' -DriveLetter (Get-ComboBoxDriveLetterValue -ComboBox $State.Controls.cmbSystemPartitionDriveLetter -DefaultValue 'S') -SizeText $systemSizeText -SizeUnit 'MiB' -DefaultSizeText $defaultSystemText -CanEditDriveLetter $true -CanEditSize $true -CanEditFillRemaining $false -FillRemainingVisibility 'Hidden' -CanRemove $false -CanReorder $false))
+	$rows.Add((New-DiskLayoutPartitionRow -PartitionType 'MSR' -Name 'MSR' -SizeText $msrSizeText -SizeUnit 'MiB' -DefaultSizeText $defaultMSRText -CanEditDriveLetter $false -CanEditSize $true -CanEditFillRemaining $false -FillRemainingVisibility 'Hidden' -CanRemove $false -CanReorder $false))
+	$rows.Add((New-DiskLayoutPartitionRow -PartitionType 'Windows' -Name 'Windows' -DriveLetter (Get-ComboBoxDriveLetterValue -ComboBox $State.Controls.cmbWindowsPartitionDriveLetter -DefaultValue 'W') -SizeText $windowsSizeText -FillRemaining $windowsFillRemaining -CanEditDriveLetter $true -CanEditSize $true -CanEditFillRemaining $true -FillRemainingVisibility 'Visible' -CanRemove $false -CanReorder $false))
 
     if ([bool]$State.Data.createRecoveryPartition) {
-        $rows.Add((New-DiskLayoutPartitionRow -PartitionType 'Recovery' -Name 'Recovery' -DriveLetter (Get-ComboBoxDriveLetterValue -ComboBox $State.Controls.cmbRecoveryPartitionDriveLetter -DefaultValue 'R') -SizeGB ([string]$State.Controls.txtRecoveryPartitionSizeGB.Text) -SizeBytes (ConvertTo-PartitionSizeBytesFromGBText -Text $State.Controls.txtRecoveryPartitionSizeGB.Text -FieldName 'Recovery Partition Size') -CanSelect $true -CanEditDriveLetter $true -CanEditSize $true -CanEditFillRemaining $false -FillRemainingVisibility 'Hidden' -CanRemove $true -CanReorder $false))
+		$rows.Add((New-DiskLayoutPartitionRow -PartitionType 'Recovery' -Name 'Recovery' -DriveLetter (Get-ComboBoxDriveLetterValue -ComboBox $State.Controls.cmbRecoveryPartitionDriveLetter -DefaultValue 'R') -SizeText $State.Controls.txtRecoveryPartitionSizeMiB.Text -SizeUnit 'MiB' -CanSelect $true -CanEditDriveLetter $true -CanEditSize $true -CanEditFillRemaining $false -FillRemainingVisibility 'Hidden' -CanRemove $true -CanReorder $false))
     }
 
     foreach ($dataPartition in @($State.Data.additionalDataPartitionsDataList)) {
@@ -448,7 +511,7 @@ function Get-DiskLayoutPartitionRows {
         if ($dataPartition.PSObject.Properties.Name -contains 'PersistDriveLetter') {
             $persistDriveLetter = [bool]$dataPartition.PersistDriveLetter
         }
-        $rows.Add((New-DiskLayoutPartitionRow -PartitionType 'Data' -Name $dataPartition.Name -Label $dataPartition.Label -DriveLetter $dataPartition.DriveLetter -SizeGB $dataPartition.SizeGB -SizeBytes ([int64]$dataPartition.SizeBytes) -FillRemaining ([bool]$dataPartition.FillRemaining) -PersistDriveLetter $persistDriveLetter -FileSystem $dataPartition.FileSystem -CanSelect $true -CanEditDriveLetter $true -CanEditSize $true -CanEditFillRemaining $true -CanEditPersistDriveLetter $true -PersistDriveLetterVisibility 'Visible' -CanRemove $true -CanReorder $true))
+		$rows.Add((New-DiskLayoutPartitionRow -PartitionType 'Data' -Name $dataPartition.Name -Label $dataPartition.Label -DriveLetter $dataPartition.DriveLetter -SizeText $dataPartition.SizeText -FillRemaining ([bool]$dataPartition.FillRemaining) -PersistDriveLetter $persistDriveLetter -FileSystem $dataPartition.FileSystem -CanSelect $true -CanEditDriveLetter $true -CanEditSize $true -CanEditFillRemaining $true -CanEditPersistDriveLetter $true -PersistDriveLetterVisibility 'Visible' -CanRemove $true -CanReorder $true))
     }
 
     return $rows.ToArray()
@@ -476,7 +539,15 @@ function Sync-DiskLayoutRowsToControls {
             'System' {
                 $row.DriveLetter = ([string]$row.DriveLetter).Trim().TrimEnd(':').ToUpperInvariant()
                 $State.Controls.cmbSystemPartitionDriveLetter.SelectedItem = ($State.Controls.cmbSystemPartitionDriveLetter.Items | Where-Object { $_.Content -eq $row.DriveLetter } | Select-Object -First 1)
+				if ($null -ne $State.Data.systemPartitionSizeText -or $row.SizeText -ne $row.DefaultSizeText) {
+					$State.Data.systemPartitionSizeText = [string]$row.SizeText
+				}
             }
+			'MSR' {
+				if ($null -ne $State.Data.msrPartitionSizeText -or $row.SizeText -ne $row.DefaultSizeText) {
+					$State.Data.msrPartitionSizeText = [string]$row.SizeText
+				}
+			}
             'Windows' {
                 $row.DriveLetter = ([string]$row.DriveLetter).Trim().TrimEnd(':').ToUpperInvariant()
                 $State.Controls.cmbWindowsPartitionDriveLetter.SelectedItem = ($State.Controls.cmbWindowsPartitionDriveLetter.Items | Where-Object { $_.Content -eq $row.DriveLetter } | Select-Object -First 1)
@@ -484,29 +555,24 @@ function Sync-DiskLayoutRowsToControls {
                     $State.Controls.txtOSPartitionSizeGB.Clear()
                 }
                 else {
-                    $State.Controls.txtOSPartitionSizeGB.Text = [string]$row.SizeGB
+					$State.Controls.txtOSPartitionSizeGB.Text = [string]$row.SizeText
                 }
             }
             'Recovery' {
                 $row.DriveLetter = ([string]$row.DriveLetter).Trim().TrimEnd(':').ToUpperInvariant()
                 $State.Controls.cmbRecoveryPartitionDriveLetter.SelectedItem = ($State.Controls.cmbRecoveryPartitionDriveLetter.Items | Where-Object { $_.Content -eq $row.DriveLetter } | Select-Object -First 1)
-                $State.Controls.txtRecoveryPartitionSizeGB.Text = [string]$row.SizeGB
+				$State.Controls.txtRecoveryPartitionSizeMiB.Text = [string]$row.SizeText
             }
             'Data' {
                 $row.DriveLetter = ([string]$row.DriveLetter).Trim().TrimEnd(':').ToUpperInvariant()
                 if ($row.FillRemaining) {
-                    $row.SizeGB = ''
-                    $row.SizeBytes = 0
-                }
-                else {
-                    $row.SizeBytes = ConvertTo-PartitionSizeBytesFromGBText -Text $row.SizeGB -FieldName "Data Partition '$($row.Name)' Size"
+					$row.SizeText = ''
                 }
                 $updatedDataPartitions.Add([PSCustomObject]@{
                         Name          = $row.Name
                         Label         = $row.Label
                         DriveLetter   = $row.DriveLetter
-                        SizeGB        = $row.SizeGB
-                        SizeBytes     = [int64]$row.SizeBytes
+						SizeText      = $row.SizeText
                         FillRemaining = [bool]$row.FillRemaining
                         PersistDriveLetter = [bool]$row.PersistDriveLetter
                         FileSystem    = $row.FileSystem
@@ -548,7 +614,7 @@ function Update-AdditionalDataPartitionsListView {
 
 function Get-DiskLayoutSizeDisplay {
     param(
-        [int64]$SizeBytes
+		[decimal]$SizeBytes
     )
 
     $sizeGb = [decimal]$SizeBytes / 1GB
@@ -562,14 +628,14 @@ function Get-DiskLayoutCapacityStatus {
     )
 
     try {
-        $diskSizeBytes = ConvertTo-PartitionSizeBytesFromGBText -Text $State.Controls.txtDiskSize.Text -FieldName 'Disk Size'
+		$diskSizeBytes = ConvertTo-PartitionSizeBytes -Text $State.Controls.txtDiskSize.Text -FieldName 'Disk Size'
     }
     catch {
         return [PSCustomObject]@{ Level = 'Red'; Message = $_.Exception.Message }
     }
 
     if ($diskSizeBytes -le 0) {
-        return [PSCustomObject]@{ Level = 'Red'; Message = 'Disk Size must be greater than 0 GB.' }
+		return [PSCustomObject]@{ Level = 'Red'; Message = 'Disk Size must be greater than 0 GiB.' }
     }
 
     $partitionRows = @($State.Controls.lstDataPartitions.ItemsSource)
@@ -577,7 +643,8 @@ function Get-DiskLayoutCapacityStatus {
         $partitionRows = @(Get-DiskLayoutPartitionRows -State $State)
     }
 
-    $fixedPartitionSizeBytes = [int64]0
+	[decimal]$fixedPartitionSizeBytes = 0
+	$bootPartitionOverrides = @{ LogicalSectorSizeBytes = Get-ComboBoxSelectedContent -ComboBox $State.Controls.cmbLogicalSectorSize }
     $fillRemainingPartitionNames = [System.Collections.Generic.List[string]]::new()
     $hasAutoSizedRecovery = $false
     foreach ($partitionRow in $partitionRows) {
@@ -588,35 +655,42 @@ function Get-DiskLayoutCapacityStatus {
             continue
         }
 
-        if ($partitionRow.PartitionType -eq 'Windows' -and [string]::IsNullOrWhiteSpace([string]$partitionRow.SizeGB)) {
+		if ($partitionRow.PartitionType -eq 'Windows' -and [string]::IsNullOrWhiteSpace($partitionRow.SizeText)) {
             return [PSCustomObject]@{ Level = 'Red'; Message = 'Windows must have a size or Fill Remaining selected.' }
         }
 
-        if ($partitionRow.PartitionType -eq 'Recovery' -and [string]::IsNullOrWhiteSpace([string]$partitionRow.SizeGB)) {
+		if ($partitionRow.PartitionType -eq 'Recovery' -and [string]::IsNullOrWhiteSpace($partitionRow.SizeText)) {
             $hasAutoSizedRecovery = $true
             continue
         }
 
-        if ($partitionRow.PartitionType -eq 'Data' -and [string]::IsNullOrWhiteSpace([string]$partitionRow.SizeGB)) {
+		if ($partitionRow.PartitionType -eq 'Data' -and [string]::IsNullOrWhiteSpace($partitionRow.SizeText)) {
             return [PSCustomObject]@{ Level = 'Red'; Message = "Data partition '$($partitionRow.Name)' must have a size or Fill Remaining selected." }
         }
 
-        if (-not [bool]$partitionRow.CanEditSize -and [int64]$partitionRow.SizeBytes -gt 0) {
-            $fixedPartitionSizeBytes += [int64]$partitionRow.SizeBytes
-            continue
-        }
-
-        try {
-            $partitionSizeBytes = ConvertTo-PartitionSizeBytesFromGBText -Text $partitionRow.SizeGB -FieldName "$($partitionRow.Name) Partition Size"
-        }
+		$isBootPartition = $partitionRow.PartitionType -in @('System', 'MSR')
+		try {
+			$partitionSizeBytes = ConvertTo-PartitionSizeBytes -Text $partitionRow.SizeText -Unit $partitionRow.SizeUnit -FieldName "$($partitionRow.Name) Partition Size" -Required:$isBootPartition
+		}
         catch {
             return [PSCustomObject]@{ Level = 'Red'; Message = $_.Exception.Message }
         }
 
-        if ($partitionSizeBytes -gt 0) {
-            $fixedPartitionSizeBytes += $partitionSizeBytes
-        }
+		if ($isBootPartition) {
+			$bootPartitionOverrides["$($partitionRow.PartitionType)PartitionSize"] = $partitionSizeBytes
+		}
+		else {
+			$fixedPartitionSizeBytes += $partitionSizeBytes
+		}
     }
+
+	try {
+		$bootSizes = Resolve-FFUPartitionSizes @bootPartitionOverrides
+		$fixedPartitionSizeBytes += [decimal]$bootSizes.SystemPartitionSize + $bootSizes.MSRPartitionSize
+	}
+	catch {
+		return [PSCustomObject]@{ Level = 'Red'; Message = $_.Exception.Message }
+	}
 
     if ($fillRemainingPartitionNames.Count -gt 1) {
         return [PSCustomObject]@{ Level = 'Red'; Message = 'Only one partition can fill remaining disk space.' }
@@ -624,7 +698,7 @@ function Get-DiskLayoutCapacityStatus {
 
     if ($fixedPartitionSizeBytes -gt $diskSizeBytes) {
         $overByBytes = $fixedPartitionSizeBytes - $diskSizeBytes
-        return [PSCustomObject]@{ Level = 'Red'; Message = "Partition sizes exceed Disk Size by $(Get-DiskLayoutSizeDisplay -SizeBytes $overByBytes) GB. Fixed total: $(Get-DiskLayoutSizeDisplay -SizeBytes $fixedPartitionSizeBytes) GB of $(Get-DiskLayoutSizeDisplay -SizeBytes $diskSizeBytes) GB." }
+		return [PSCustomObject]@{ Level = 'Red'; Message = "Partition sizes exceed Disk Size by $(Get-DiskLayoutSizeDisplay -SizeBytes $overByBytes) GiB. Fixed total: $(Get-DiskLayoutSizeDisplay -SizeBytes $fixedPartitionSizeBytes) GiB of $(Get-DiskLayoutSizeDisplay -SizeBytes $diskSizeBytes) GiB." }
     }
 
     $remainingBytes = $diskSizeBytes - $fixedPartitionSizeBytes
@@ -641,7 +715,7 @@ function Get-DiskLayoutCapacityStatus {
         'left unallocated'
     }
 
-    return [PSCustomObject]@{ Level = 'Green'; Message = "Partition sizes fit within Disk Size. $(Get-DiskLayoutSizeDisplay -SizeBytes $remainingBytes) GB $remainingPurpose." }
+	return [PSCustomObject]@{ Level = 'Green'; Message = "Partition sizes fit within Disk Size. $(Get-DiskLayoutSizeDisplay -SizeBytes $remainingBytes) GiB $remainingPurpose." }
 }
 
 function Update-DiskLayoutCapacityStatus {
@@ -689,8 +763,7 @@ function Update-DiskLayoutFillRemainingState {
             }
         }
 
-        $PartitionRow.SizeGB = ''
-        $PartitionRow.SizeBytes = 0
+		$PartitionRow.SizeText = ''
         if ($PartitionRow.PartitionType -eq 'Windows') {
             $State.Controls.txtOSPartitionSizeGB.Clear()
         }
@@ -784,8 +857,10 @@ function Clear-AdditionalDataPartitions {
         [psobject]$State
     )
 
-    $result = [System.Windows.MessageBox]::Show("Are you sure you want to clear all additional data partitions?", "Clear Data Partitions", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+    $result = Show-FFUDialog -Owner $State.Window -Message "Are you sure you want to clear all additional data partitions?" -Title "Clear Data Partitions" -Buttons YesNo -Icon Question
     if ($result -ne [System.Windows.MessageBoxResult]::Yes) { return }
+
+	Sync-DiskLayoutRowsToControls -State $State
 
     if ($null -eq $State.Data.additionalDataPartitionsDataList) {
         $State.Data.additionalDataPartitionsDataList = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -808,7 +883,7 @@ function Reset-DiskLayoutToDefaults {
 
 	if ($PromptForConfirmation) {
 		$message = "Reset the partition layout to FFU Builder defaults?`n`nThis will restore the default System, MSR, Windows, and Recovery partitions and remove all additional data partitions.`n`nDisk Size and Logical Sector Size will not change."
-		$result = [System.Windows.MessageBox]::Show($message, "Reset Partition Layout", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+		$result = Show-FFUDialog -Owner $State.Window -Message $message -Title "Reset Partition Layout" -Buttons YesNo -Icon Question
 		if ($result -ne [System.Windows.MessageBoxResult]::Yes) {
 			WriteLog "ResetDiskLayoutToDefaults: User cancelled."
 			return $false
@@ -826,7 +901,9 @@ function Reset-DiskLayoutToDefaults {
 	$State.Controls.cmbWindowsPartitionDriveLetter.SelectedItem = ($State.Controls.cmbWindowsPartitionDriveLetter.Items | Where-Object { $_.Content -eq $State.Defaults.generalDefaults.WindowsPartitionDriveLetter } | Select-Object -First 1)
 	$State.Controls.cmbRecoveryPartitionDriveLetter.SelectedItem = ($State.Controls.cmbRecoveryPartitionDriveLetter.Items | Where-Object { $_.Content -eq $State.Defaults.generalDefaults.RecoveryPartitionDriveLetter } | Select-Object -First 1)
 	$State.Controls.txtOSPartitionSizeGB.Clear()
-	$State.Controls.txtRecoveryPartitionSizeGB.Clear()
+	$State.Controls.txtRecoveryPartitionSizeMiB.Clear()
+	$State.Data.systemPartitionSizeText = $null
+	$State.Data.msrPartitionSizeText = $null
 	$State.Data.createRecoveryPartition = $true
 
 	Clear-AdditionalDataPartitionForm -State $State
@@ -846,6 +923,7 @@ function Restore-RecoveryPartition {
         [psobject]$State
     )
 
+	Sync-DiskLayoutRowsToControls -State $State
     $State.Data.createRecoveryPartition = $true
     Update-AdditionalDataPartitionsListView -State $State
 }
@@ -904,12 +982,27 @@ function Test-DiskLayoutConfiguration {
         $errors.Add("Data partition name '$($duplicateDataName.Name)' is used more than once.")
     }
 
-    [uint64]$fixedPartitionSizeBytes = 260MB + 16MB
+	[decimal]$fixedPartitionSizeBytes = 0
+	try {
+		$bootSizes = Resolve-FFUPartitionSizes -LogicalSectorSizeBytes $Config.LogicalSectorSizeBytes -SystemPartitionSize $Config.SystemPartitionSize -MSRPartitionSize $Config.MSRPartitionSize
+		$fixedPartitionSizeBytes = [decimal]$bootSizes.SystemPartitionSize + $bootSizes.MSRPartitionSize
+	}
+	catch {
+		$errors.Add($_.Exception.Message)
+	}
     if ($Config.OSPartitionSize -gt 0) {
         $fixedPartitionSizeBytes += [uint64]$Config.OSPartitionSize
     }
-    if ([bool]$Config.CreateRecoveryPartition -and $Config.RecoveryPartitionSize -gt 0) {
-        $fixedPartitionSizeBytes += [uint64]$Config.RecoveryPartitionSize
+	if ([bool]$Config.CreateRecoveryPartition) {
+		if ($Config.RecoveryPartitionSize -gt 0) {
+			if ([uint64]$Config.RecoveryPartitionSize -lt 990MB) {
+				$errors.Add('Recovery Partition Size must be at least 990 MiB.')
+			}
+			$fixedPartitionSizeBytes += [uint64]$Config.RecoveryPartitionSize
+		}
+		else {
+			$fixedPartitionSizeBytes += 990MB
+		}
     }
     foreach ($dataPartition in $dataPartitions) {
         if ($dataPartition.FillRemaining) { continue }
@@ -921,16 +1014,16 @@ function Test-DiskLayoutConfiguration {
     }
 
     if ([uint64]$Config.Disksize -le 0) {
-        $errors.Add('Disk Size must be greater than 0 GB.')
+		$errors.Add('Disk Size must be greater than 0 GiB.')
     }
     elseif ($fixedPartitionSizeBytes -gt [uint64]$Config.Disksize) {
         $fixedPartitionSizeGB = [Math]::Round(($fixedPartitionSizeBytes / 1GB), 2)
         $diskSizeGB = [Math]::Round(([uint64]$Config.Disksize / 1GB), 2)
-        $errors.Add("Fixed partition sizes total $fixedPartitionSizeGB GB, which exceeds the configured disk size of $diskSizeGB GB.")
+		$errors.Add("Fixed partition sizes total $fixedPartitionSizeGB GiB, which exceeds the configured disk size of $diskSizeGB GiB.")
     }
 
     if ($errors.Count -gt 0) {
-        [System.Windows.MessageBox]::Show(($errors -join [System.Environment]::NewLine), "Disk Layout Validation", "OK", "Warning") | Out-Null
+        Show-FFUDialog -Owner $State.Window -Message ($errors -join [System.Environment]::NewLine) -Title "Disk Layout Validation" -Icon Warning | Out-Null
         return $false
     }
 
@@ -956,13 +1049,7 @@ function Add-AdditionalDataPartition {
         [psobject]$State
     )
 
-    try {
-        Sync-DiskLayoutRowsToControls -State $State
-    }
-    catch {
-        [System.Windows.MessageBox]::Show($_.Exception.Message, "Disk Layout", "OK", "Warning") | Out-Null
-        return $false
-    }
+	Sync-DiskLayoutRowsToControls -State $State
 
     if ($null -eq $State.Data.additionalDataPartitionsDataList) {
         $State.Data.additionalDataPartitionsDataList = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -974,13 +1061,13 @@ function Add-AdditionalDataPartition {
     }
 
     if ($State.Data.additionalDataPartitionsDataList | Where-Object { $_.Name -ieq $partitionName } | Select-Object -First 1) {
-        [System.Windows.MessageBox]::Show("A data partition named '$partitionName' already exists.", "Duplicate Data Partition", "OK", "Warning") | Out-Null
+        Show-FFUDialog -Owner $State.Window -Message "A data partition named '$partitionName' already exists." -Title "Duplicate Data Partition" -Icon Warning | Out-Null
         return $false
     }
 
     $driveLetter = ([string](Get-ComboBoxSelectedContent -ComboBox $State.Controls.cmbDataPartitionDriveLetter)).Trim().TrimEnd(':').ToUpperInvariant()
     if ([string]::IsNullOrWhiteSpace($driveLetter) -or $driveLetter -notmatch '^[D-Z]$') {
-        [System.Windows.MessageBox]::Show("Select a drive letter from D through Z for the data partition.", "Data Partition Drive Letter", "OK", "Warning") | Out-Null
+        Show-FFUDialog -Owner $State.Window -Message "Select a drive letter from D through Z for the data partition." -Title "Data Partition Drive Letter" -Icon Warning | Out-Null
         return $false
     }
 
@@ -993,51 +1080,50 @@ function Add-AdditionalDataPartition {
     }
 
     if ($reservedDriveLetters -contains $driveLetter) {
-        [System.Windows.MessageBox]::Show("Drive letter $driveLetter is already used by a required build partition.", "Duplicate Drive Letter", "OK", "Warning") | Out-Null
+        Show-FFUDialog -Owner $State.Window -Message "Drive letter $driveLetter is already used by a required build partition." -Title "Duplicate Drive Letter" -Icon Warning | Out-Null
         return $false
     }
 
     if ($State.Data.additionalDataPartitionsDataList | Where-Object { $_.DriveLetter -eq $driveLetter } | Select-Object -First 1) {
-        [System.Windows.MessageBox]::Show("Drive letter $driveLetter is already used by another data partition.", "Duplicate Drive Letter", "OK", "Warning") | Out-Null
+        Show-FFUDialog -Owner $State.Window -Message "Drive letter $driveLetter is already used by another data partition." -Title "Duplicate Drive Letter" -Icon Warning | Out-Null
         return $false
     }
 
     $fillRemaining = $true -eq $State.Controls.chkDataPartitionFillRemaining.IsChecked
     $persistDriveLetter = $true -eq $State.Controls.chkDataPartitionPersistDriveLetter.IsChecked
     if ($fillRemaining -and [string]::IsNullOrWhiteSpace([string]$State.Controls.txtOSPartitionSizeGB.Text)) {
-        [System.Windows.MessageBox]::Show("Set a fixed Windows partition size before making a data partition fill the remaining VHDX space.", "Windows Partition Size Required", "OK", "Warning") | Out-Null
+        Show-FFUDialog -Owner $State.Window -Message "Set a fixed Windows partition size before making a data partition fill the remaining VHDX space." -Title "Windows Partition Size Required" -Icon Warning | Out-Null
         return $false
     }
     if ($fillRemaining -and ($State.Data.additionalDataPartitionsDataList | Where-Object { $_.FillRemaining } | Select-Object -First 1)) {
-        [System.Windows.MessageBox]::Show("Only one data partition can fill the remaining VHDX space.", "Fill Remaining Already Used", "OK", "Warning") | Out-Null
+        Show-FFUDialog -Owner $State.Window -Message "Only one data partition can fill the remaining VHDX space." -Title "Fill Remaining Already Used" -Icon Warning | Out-Null
         return $false
     }
 
     $sizeBytes = [int64]0
-    $sizeGbDisplay = ''
+	$sizeText = ''
     if (-not $fillRemaining) {
         try {
-            $sizeBytes = ConvertTo-PartitionSizeBytesFromGBText -Text $State.Controls.txtDataPartitionSizeGB.Text -FieldName 'Data Partition Size'
+			$sizeBytes = ConvertTo-PartitionSizeBytes -Text $State.Controls.txtDataPartitionSizeGB.Text -FieldName 'Data Partition Size'
         }
         catch {
-            [System.Windows.MessageBox]::Show($_.Exception.Message, "Data Partition Size", "OK", "Warning") | Out-Null
+            Show-FFUDialog -Owner $State.Window -Message $_.Exception.Message -Title "Data Partition Size" -Icon Warning | Out-Null
             return $false
         }
 
         if ($sizeBytes -le 0) {
-            [System.Windows.MessageBox]::Show("Enter a data partition size or select Fill Remaining.", "Data Partition Size", "OK", "Warning") | Out-Null
+            Show-FFUDialog -Owner $State.Window -Message "Enter a data partition size or select Fill Remaining." -Title "Data Partition Size" -Icon Warning | Out-Null
             return $false
         }
 
-        $sizeGbDisplay = Get-PartitionSizeGBDisplay -SizeBytes $sizeBytes
+		$sizeText = $State.Controls.txtDataPartitionSizeGB.Text.Trim()
     }
 
     $newItem = [PSCustomObject]@{
         Name          = $partitionName
         Label         = $partitionName
         DriveLetter   = $driveLetter
-        SizeGB        = $sizeGbDisplay
-        SizeBytes     = $sizeBytes
+		SizeText      = $sizeText
         FillRemaining = $fillRemaining
         PersistDriveLetter = $persistDriveLetter
         FileSystem    = 'NTFS'
@@ -1077,10 +1163,11 @@ function Remove-SelectedDataPartition {
 
     $itemsToRemove = @($State.Controls.lstDataPartitions.Items | Where-Object { $_.IsSelected -and $_.CanRemove })
     if ($itemsToRemove.Count -eq 0) {
-        [System.Windows.MessageBox]::Show("Select one or more removable partitions to remove.", "Selection Required", "OK", "Warning") | Out-Null
+        Show-FFUDialog -Owner $State.Window -Message "Select one or more removable partitions to remove." -Title "Selection Required" -Icon Warning | Out-Null
         return
     }
 
+	Sync-DiskLayoutRowsToControls -State $State
     foreach ($itemToRemove in $itemsToRemove) {
         if ($itemToRemove.PartitionType -eq 'Recovery') {
             $State.Data.createRecoveryPartition = $false
@@ -1106,14 +1193,12 @@ function Get-AdditionalDataPartitionConfigRows {
         return @()
     }
 
-    Sync-DiskLayoutRowsToControls -State $State
-
     return @($State.Data.additionalDataPartitionsDataList | ForEach-Object {
             [PSCustomObject]@{
                 Name          = $_.Name
                 Label         = $_.Label
                 DriveLetter   = $_.DriveLetter
-                SizeBytes     = [int64]$_.SizeBytes
+				SizeBytes     = if ($_.FillRemaining) { 0L } else { ConvertTo-PartitionSizeBytes -Text $_.SizeText -FieldName "Data Partition '$($_.Name)' Size" }
                 FillRemaining = [bool]$_.FillRemaining
                 PersistDriveLetter = [bool]$_.PersistDriveLetter
                 FileSystem    = $_.FileSystem
@@ -1182,20 +1267,21 @@ function Import-AdditionalDataPartitionsFromConfig {
             }
         }
 
-        [int64]$sizeBytes = 0
-        if ($partition.PSObject.Properties.Name -contains 'SizeBytes') {
-            [int64]::TryParse([string]$partition.SizeBytes, [ref]$sizeBytes) | Out-Null
-        }
-        elseif ($partition.PSObject.Properties.Name -contains 'SizeGB') {
-            $sizeBytes = ConvertTo-PartitionSizeBytesFromGBText -Text $partition.SizeGB -FieldName "Data Partition '$partitionName' Size"
-        }
+		[int64]$sizeBytes = 0
+		if (-not $fillRemaining) {
+			if (-not [string]::IsNullOrWhiteSpace($partition.SizeBytes) -and (-not [int64]::TryParse([string]$partition.SizeBytes, [ref]$sizeBytes) -or $sizeBytes -lt 0)) {
+				throw "Data partition '$partitionName' SizeBytes must be a nonnegative whole number of bytes."
+			}
+			if ($sizeBytes -eq 0 -and $partition.PSObject.Properties.Name -contains 'SizeGB') {
+				$sizeBytes = ConvertTo-PartitionSizeBytes -Text $partition.SizeGB -FieldName "Data Partition '$partitionName' Size"
+			}
+		}
 
         $State.Data.additionalDataPartitionsDataList.Add([PSCustomObject]@{
                 Name          = $partitionName
                 Label         = $partitionLabel
                 DriveLetter   = $driveLetter
-                SizeGB        = Get-PartitionSizeGBDisplay -SizeBytes $sizeBytes
-                SizeBytes     = $sizeBytes
+				SizeText      = Format-PartitionSizeText -SizeBytes $sizeBytes
                 FillRemaining = $fillRemaining
                 PersistDriveLetter = $persistDriveLetter
                 FileSystem    = $fileSystem
@@ -1272,12 +1358,12 @@ function Invoke-LoadConfiguration {
         }
         catch {
             WriteLog "LoadConfig Error: Failed reading file $filePath : $($_.Exception.Message)"
-            [System.Windows.MessageBox]::Show("Failed to read the configuration file.`n$($_.Exception.Message)", "Load Error", "OK", "Error")
+            Show-FFUDialog -Owner $State.Window -Message "Failed to read the configuration file.`n$($_.Exception.Message)" -Title "Load Error" -Icon Error | Out-Null
             return
         }
         if ([string]::IsNullOrWhiteSpace($raw)) {
             WriteLog "LoadConfig Error: File $filePath is empty."
-            [System.Windows.MessageBox]::Show("The selected configuration file is empty.", "Load Error", "OK", "Error")
+            Show-FFUDialog -Owner $State.Window -Message "The selected configuration file is empty." -Title "Load Error" -Icon Error | Out-Null
             return
         }
         $configContent = $null
@@ -1286,12 +1372,12 @@ function Invoke-LoadConfiguration {
         }
         catch {
             WriteLog "LoadConfig Error: JSON parse failure for $filePath : $($_.Exception.Message)"
-            [System.Windows.MessageBox]::Show("Failed to parse the configuration file (invalid JSON).`n$($_.Exception.Message)", "Load Error", "OK", "Error")
+            Show-FFUDialog -Owner $State.Window -Message "Failed to parse the configuration file (invalid JSON).`n$($_.Exception.Message)" -Title "Load Error" -Icon Error | Out-Null
             return
         }
         if ($null -eq $configContent) {
             WriteLog "LoadConfig Error: Parsed config object is null after $filePath."
-            [System.Windows.MessageBox]::Show("Parsed configuration object was null.", "Load Error", "OK", "Error")
+            Show-FFUDialog -Owner $State.Window -Message "Parsed configuration object was null." -Title "Load Error" -Icon Error | Out-Null
             return
         }
         WriteLog "LoadConfig: Successfully parsed config file. Top-level keys: $($configContent.PSObject.Properties.Name -join ', ')"
@@ -1301,7 +1387,7 @@ function Invoke-LoadConfiguration {
     }
     catch {
         WriteLog "LoadConfig FATAL Error: $($_.Exception.ToString())"
-        [System.Windows.MessageBox]::Show("Error loading config file:`n$($_.Exception.Message)", "Error", "OK", "Error")
+        Show-FFUDialog -Owner $State.Window -Message "Error loading config file:`n$($_.Exception.Message)" -Title "Error" -Icon Error | Out-Null
     }
 }
 
@@ -1356,6 +1442,20 @@ function Select-VMSwitchFromConfig {
     }
 }
 
+function Set-PEDriverConfig {
+	param(
+		[Parameter(Mandatory = $true)][psobject]$ConfigContent,
+		[Parameter(Mandatory = $true)][psobject]$State
+	)
+
+	$State.Controls.chkAddPEDriversToWinRE.IsChecked = $false
+	$State.Controls.chkCacheWinREInVHDX.IsChecked = $false
+	Set-UIValue -ControlName 'chkCopyPEDrivers' -PropertyName 'IsChecked' -ConfigObject $ConfigContent -ConfigKey 'CopyPEDrivers' -State $State
+	Set-UIValue -ControlName 'chkUseDriversAsPEDrivers' -PropertyName 'IsChecked' -ConfigObject $ConfigContent -ConfigKey 'UseDriversAsPEDrivers' -State $State
+	Set-UIValue -ControlName 'chkAddPEDriversToWinRE' -PropertyName 'IsChecked' -ConfigObject $ConfigContent -ConfigKey 'AddPEDriversToWinRE' -State $State
+	Set-UIValue -ControlName 'chkCacheWinREInVHDX' -PropertyName 'IsChecked' -ConfigObject $ConfigContent -ConfigKey 'CacheWinREInVHDX' -State $State
+}
+
 function Update-UIFromConfig {
     param(
         [Parameter(Mandatory = $true)]
@@ -1363,6 +1463,14 @@ function Update-UIFromConfig {
         [Parameter(Mandatory = $true)]
         [psobject]$State
     )
+
+    $vmTimeoutProperty = $ConfigContent.PSObject.Properties['VMTimeoutMinutes']
+    $vmTimeoutMinutes = if ($null -eq $vmTimeoutProperty) {
+        $State.Defaults.generalDefaults.VMTimeoutMinutes
+    }
+    else {
+        ConvertTo-FFUVMTimeoutMinutes -Value $vmTimeoutProperty.Value
+    }
 
     WriteLog "Applying loaded configuration to the UI."
 
@@ -1452,24 +1560,12 @@ function Update-UIFromConfig {
     # Hyper-V Settings
     Set-UIValue -ControlName 'chkEnableVMNetworking' -PropertyName 'IsChecked' -ConfigObject $ConfigContent -ConfigKey 'EnableVMNetworking' -State $State
     Select-VMSwitchFromConfig -State $State -ConfigContent $ConfigContent
-    Set-UIValue -ControlName 'txtDiskSize' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'Disksize' -TransformValue { param($val) $val / 1GB } -State $State
     Set-UIValue -ControlName 'txtMemory' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'Memory' -TransformValue { param($val) $val / 1GB } -State $State
     Set-UIValue -ControlName 'txtProcessors' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'Processors' -State $State
     Set-UIValue -ControlName 'txtVMLocation' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'VMLocation' -State $State
     Set-UIValue -ControlName 'txtVMNamePrefix' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'FFUPrefix' -State $State
-    Set-UIValue -ControlName 'txtOSPartitionSizeGB' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'OSPartitionSize' -TransformValue { param($val) Get-PartitionSizeGBDisplay -SizeBytes $val } -State $State
-    Set-UIValue -ControlName 'txtRecoveryPartitionSizeGB' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'RecoveryPartitionSize' -TransformValue { param($val) Get-PartitionSizeGBDisplay -SizeBytes $val } -State $State
-    if ($ConfigContent.PSObject.Properties.Name -contains 'CreateRecoveryPartition') {
-        $State.Data.createRecoveryPartition = [System.Convert]::ToBoolean($ConfigContent.CreateRecoveryPartition)
-    }
-    else {
-        $State.Data.createRecoveryPartition = $true
-    }
-    Set-UIValue -ControlName 'cmbSystemPartitionDriveLetter' -PropertyName 'SelectedItem' -ConfigObject $ConfigContent -ConfigKey 'SystemPartitionDriveLetter' -TransformValue { param($val) ([string]$val).Trim().TrimEnd(':').ToUpperInvariant() } -State $State
-    Set-UIValue -ControlName 'cmbWindowsPartitionDriveLetter' -PropertyName 'SelectedItem' -ConfigObject $ConfigContent -ConfigKey 'WindowsPartitionDriveLetter' -TransformValue { param($val) ([string]$val).Trim().TrimEnd(':').ToUpperInvariant() } -State $State
-    Set-UIValue -ControlName 'cmbRecoveryPartitionDriveLetter' -PropertyName 'SelectedItem' -ConfigObject $ConfigContent -ConfigKey 'RecoveryPartitionDriveLetter' -TransformValue { param($val) ([string]$val).Trim().TrimEnd(':').ToUpperInvariant() } -State $State
-    Import-AdditionalDataPartitionsFromConfig -State $State -ConfigContent $ConfigContent
-    Set-UIValue -ControlName 'cmbLogicalSectorSize' -PropertyName 'SelectedItem' -ConfigObject $ConfigContent -ConfigKey 'LogicalSectorSizeBytes' -TransformValue { param($val) $val.ToString() } -State $State
+    $State.Controls.txtVMTimeoutMinutes.Text = [string]$vmTimeoutMinutes
+	Set-DiskLayoutConfig -State $State -ConfigContent $ConfigContent
     $State.Controls.spVMNetworkingSettings.IsEnabled = $true -eq $State.Controls.chkEnableVMNetworking.IsChecked
     if (-not ($true -eq $State.Controls.chkEnableVMNetworking.IsChecked)) {
         $State.Controls.txtCustomVMSwitchName.Visibility = 'Collapsed'
@@ -1573,10 +1669,14 @@ function Update-UIFromConfig {
     Set-UIValue -ControlName 'chkCopyDrivers' -PropertyName 'IsChecked' -ConfigObject $ConfigContent -ConfigKey 'CopyDrivers' -State $State
     # Set-UIValue -ControlName 'cmbMake' -PropertyName 'SelectedItem' -ConfigObject $ConfigContent -ConfigKey 'Make' -State $State
     Set-UIValue -ControlName 'txtDriversFolder' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'DriversFolder' -State $State
+	Set-UIValue -ControlName 'txtDriversTempPath' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'DriversTempPath' -State $State
+	$driversTempPathProperty = $ConfigContent.PSObject.Properties['DriversTempPath']
+	if ($null -eq $driversTempPathProperty -or [string]::IsNullOrWhiteSpace([string]$driversTempPathProperty.Value)) {
+		$State.Controls.txtDriversTempPath.Text = Get-DriverWorkspaceDefaultRoot -DriversFolder $State.Controls.txtDriversFolder.Text
+	}
     Set-UIValue -ControlName 'txtPEDriversFolder' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'PEDriversFolder' -State $State
     Set-UIValue -ControlName 'txtDriversJsonPath' -PropertyName 'Text' -ConfigObject $ConfigContent -ConfigKey 'DriversJsonPath' -State $State
-    Set-UIValue -ControlName 'chkCopyPEDrivers' -PropertyName 'IsChecked' -ConfigObject $ConfigContent -ConfigKey 'CopyPEDrivers' -State $State
-    Set-UIValue -ControlName 'chkUseDriversAsPEDrivers' -PropertyName 'IsChecked' -ConfigObject $ConfigContent -ConfigKey 'UseDriversAsPEDrivers' -State $State
+	Set-PEDriverConfig -ConfigContent $ConfigContent -State $State
     Set-UIValue -ControlName 'chkCompressDriversToWIM' -PropertyName 'IsChecked' -ConfigObject $ConfigContent -ConfigKey 'CompressDownloadedDriversToWim' -State $State
 
     # Updates tab
@@ -1832,11 +1932,11 @@ function Invoke-SaveConfiguration {
             $sortedConfig = [ordered]@{}
             foreach ($k in ($config.Keys | Sort-Object)) { $sortedConfig[$k] = $config[$k] }
             $sortedConfig | ConvertTo-Json -Depth 10 | Set-Content -Path $savePath -Encoding UTF8
-            [System.Windows.MessageBox]::Show("Configuration file saved to:`n$savePath", "Success", "OK", "Information")
+            Show-FFUDialog -Owner $State.Window -Message "Configuration file saved to:`n$savePath" -Title "Success" -Icon Information | Out-Null
         }
     }
     catch {
-        [System.Windows.MessageBox]::Show("Error saving config file:`n$($_.Exception.Message)", "Error", "OK", "Error")
+        Show-FFUDialog -Owner $State.Window -Message "Error saving config file:`n$($_.Exception.Message)" -Title "Error" -Icon Error | Out-Null
     }
 }
 
@@ -1878,7 +1978,7 @@ function Invoke-RestoreDefaults {
         $appsISOPath = Join-Path $rootPath 'Apps.iso'
         
         $msg = "Restore Defaults will:`n`n- Delete generated config and app/driver list JSON files`n- Remove ISO files (Deploy, Apps) if present`n- Remove Apps/Update/downloaded artifacts`n- Remove driver folder contents (not the folder)`n- Remove FFU files in the capture folder`n`nSample/template files and VM/VHDX cache are NOT removed.`n`nProceed?"
-        $result = [System.Windows.MessageBox]::Show($msg, "Confirm Restore Defaults", "YesNo", "Warning")
+        $result = Show-FFUDialog -Owner $State.Window -Message $msg -Title "Confirm Restore Defaults" -Buttons YesNo -Icon Warning
         if ($result -ne [System.Windows.MessageBoxResult]::Yes) {
             WriteLog "RestoreDefaults: User cancelled."
             return
@@ -1952,11 +2052,11 @@ function Invoke-RestoreDefaults {
 		$null = Reset-DiskLayoutToDefaults -State $State
 
         WriteLog "RestoreDefaults: Completed."
-        [System.Windows.MessageBox]::Show("Environment restored to defaults.", "Restore Defaults", "OK", "Information")
+        Show-FFUDialog -Owner $State.Window -Message "Environment restored to defaults." -Title "Restore Defaults" -Icon Information | Out-Null
     }
     catch {
         WriteLog "RestoreDefaults: Failed with $($_.Exception.Message)"
-        [System.Windows.MessageBox]::Show("Restore Defaults failed:`n$($_.Exception.Message)", "Error", "OK", "Error")
+        Show-FFUDialog -Owner $State.Window -Message "Restore Defaults failed:`n$($_.Exception.Message)" -Title "Error" -Icon Error | Out-Null
     }
 }
 
@@ -2035,20 +2135,7 @@ function Import-ConfigSupplementalAssets {
                     $defaultArch = $State.Controls.cmbWindowsArch.SelectedItem
                     $appsBuffer = [System.Collections.Generic.List[object]]::new()
                     foreach ($appInfo in $importedAppsData.apps) {
-                        $arch = if ($appInfo.source -eq 'msstore') { 'NA' } else {
-                            if ($appInfo.PSObject.Properties['architecture']) { $appInfo.architecture } else { $defaultArch }
-                        }
-                        $appsBuffer.Add([PSCustomObject]@{
-                                IsSelected               = $true
-                                Name                     = $appInfo.name
-                                Id                       = $appInfo.id
-                                Version                  = ""
-                                Source                   = $appInfo.source
-                                Architecture             = $arch
-                                AdditionalExitCodes      = if ($appInfo.PSObject.Properties['AdditionalExitCodes']) { $appInfo.AdditionalExitCodes } else { "" }
-                                IgnoreNonZeroExitCodes   = if ($appInfo.PSObject.Properties['IgnoreNonZeroExitCodes']) { [bool]$appInfo.IgnoreNonZeroExitCodes } else { $false }
-                                DownloadStatus           = ""
-                            })
+						$appsBuffer.Add((ConvertTo-WingetListItem -App $appInfo -DefaultArchitecture $defaultArch))
                     }
                     $State.Controls.lstWingetResults.ItemsSource = $appsBuffer.ToArray()
                     Request-ListViewColumnAutoResize -ListView $State.Controls.lstWingetResults
@@ -2172,6 +2259,7 @@ function Import-ConfigSupplementalAssets {
                                 }
                                 $driverObj = [PSCustomObject]@{
                                     IsSelected     = $true
+									IgnoreDriverDownloadErrors = Get-DriverIgnoreDownloadErrors -DriverItem $modelEntry
                                     Make           = $makeName
                                     Model          = $displayModel
                                     DownloadStatus = $downloadStatus
@@ -2265,7 +2353,7 @@ function Import-ConfigSupplementalAssets {
             "Optional helper file(s) referenced in the configuration were not found:`n" +
             ($missing | ForEach-Object { "- $_" } | Out-String) +
             "`nThese files are optional. They won't exist until you create Winget (AppList.json), User (UserAppList.json), or Driver (Drivers.json) manifests. You can create them later or ignore this message."
-        [System.Windows.MessageBox]::Show($msg.TrimEnd(), "Configuration Loaded - Optional Files Missing", "OK", "Information") | Out-Null
+        Show-FFUDialog -Owner $State.Window -Message ($msg.TrimEnd()) -Title "Configuration Loaded - Optional Files Missing" -Icon Information | Out-Null
     }
 
     WriteLog ("SupplementalImport: Complete. Winget={0} BYO={1} Drivers={2} Missing={3}" -f $loadedWinget, $loadedBYO, $loadedDrivers, $missing.Count)
